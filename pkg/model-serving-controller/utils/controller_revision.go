@@ -63,18 +63,11 @@ func CreateControllerRevision(ctx context.Context, client kubernetes.Interface, 
 	controllerRevisionName := GenerateControllerRevisionName(ms.Name, revision)
 	existing, err := client.AppsV1().ControllerRevisions(ms.Namespace).Get(ctx, controllerRevisionName, metav1.GetOptions{})
 	if err == nil {
-		// If already exists, check if data has changed
+		// A revision name identifies immutable historical template data. Never
+		// overwrite it: doing so would make stable ordinal recovery use a
+		// template different from the one referenced by live resources.
 		if string(existing.Data.Raw) != string(data) {
-			existing.Data = runtime.RawExtension{
-				Raw: data,
-			}
-			existing.Revision++
-			updated, updateErr := client.AppsV1().ControllerRevisions(ms.Namespace).Update(ctx, existing, metav1.UpdateOptions{})
-			if updateErr != nil {
-				return nil, fmt.Errorf("failed to update ControllerRevision: %v", updateErr)
-			}
-			klog.V(4).Infof("Updated ControllerRevision %s/%s with revision %s", ms.Namespace, controllerRevisionName, revision)
-			return updated, nil
+			return nil, fmt.Errorf("ControllerRevision %s/%s already exists with different template data", ms.Namespace, controllerRevisionName)
 		}
 		return existing, nil
 	} else if !apierrors.IsNotFound(err) {
@@ -129,6 +122,15 @@ func GetControllerRevision(
 	return cr, nil
 }
 
+func ListControllerRevisions(ctx context.Context, client kubernetes.Interface, ms *workloadv1alpha1.ModelServing) ([]appsv1.ControllerRevision, error) {
+	selector := labels.SelectorFromSet(map[string]string{ControllerRevisionLabelKey: ms.Name})
+	list, err := client.AppsV1().ControllerRevisions(ms.Namespace).List(ctx, metav1.ListOptions{LabelSelector: selector.String()})
+	if err != nil {
+		return nil, fmt.Errorf("failed to list ControllerRevisions: %v", err)
+	}
+	return list.Items, nil
+}
+
 // GetRolesFromControllerRevision extracts roles template data from a ControllerRevision
 func GetRolesFromControllerRevision(cr *appsv1.ControllerRevision) ([]workloadv1alpha1.Role, error) {
 	if cr == nil || cr.Data.Raw == nil {
@@ -156,6 +158,21 @@ func GetRolesFromControllerRevision(cr *appsv1.ControllerRevision) ([]workloadv1
 	return roles, nil
 }
 
+// ModelServingAtRevision rebuilds ms with the revisioned fields recorded in cr.
+// A ControllerRevision written before v1 revision data records only the Roles.
+func ModelServingAtRevision(ms *workloadv1alpha1.ModelServing, cr *appsv1.ControllerRevision) (*workloadv1alpha1.ModelServing, error) {
+	if cr != nil && cr.Annotations[ControllerRevisionDataVersionAnnotation] == ControllerRevisionDataVersionV1 {
+		return ApplyRevision(ms, cr)
+	}
+	roles, err := GetRolesFromControllerRevision(cr)
+	if err != nil {
+		return nil, err
+	}
+	result := ms.DeepCopy()
+	result.Spec.Template.Roles = roles
+	return result, nil
+}
+
 // CleanupOldControllerRevisions deletes old ControllerRevisions that are no longer in use.
 // In ModelServing, we typically have at most two revisions (CurrentRevision and UpdateRevision),
 // so this cleanup removes all revisions except CurrentRevision and UpdateRevision.
@@ -163,6 +180,7 @@ func CleanupOldControllerRevisions(
 	ctx context.Context,
 	client kubernetes.Interface,
 	ms *workloadv1alpha1.ModelServing,
+	referencedRevisions ...string,
 ) error {
 	// Get all ControllerRevisions for this ModelServing
 	selector := labels.SelectorFromSet(map[string]string{
@@ -184,14 +202,25 @@ func CleanupOldControllerRevisions(
 	if ms.Status.UpdateRevision != "" {
 		updateRevisionName = GenerateControllerRevisionName(ms.Name, ms.Status.UpdateRevision)
 	}
+	preservedRevisionNames := make(map[string]struct{}, len(referencedRevisions)+2)
+	if currentRevisionName != "" {
+		preservedRevisionNames[currentRevisionName] = struct{}{}
+	}
+	if updateRevisionName != "" {
+		preservedRevisionNames[updateRevisionName] = struct{}{}
+	}
+	for _, referencedRevision := range referencedRevisions {
+		if referencedRevision != "" {
+			preservedRevisionNames[GenerateControllerRevisionName(ms.Name, referencedRevision)] = struct{}{}
+		}
+	}
 
 	// Delete all revisions except CurrentRevision and UpdateRevision
 	deletedCount := 0
 	for i := range list.Items {
 		revision := &list.Items[i]
 		// Skip if this revision must be preserved
-		if (currentRevisionName != "" && revision.Name == currentRevisionName) ||
-			(updateRevisionName != "" && revision.Name == updateRevisionName) {
+		if _, preserved := preservedRevisionNames[revision.Name]; preserved {
 			continue
 		}
 

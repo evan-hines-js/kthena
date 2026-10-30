@@ -156,11 +156,66 @@ type RolloutStrategy struct {
 	// +kubebuilder:validation:Enum={ServingGroupRollingUpdate,RoleRollingUpdate}
 	Type RolloutStrategyType `json:"type"`
 
+	// UpdateMethod selects how outdated ServingGroups or Roles are moved to the desired revision.
+	// Supported values are Recreate (default) and InPlace.
+	//
+	// InPlace patches container images on existing Pods when only regular-container images change.
+	// Otherwise the ServingGroup, or the Role instance under RoleRollingUpdate, is recreated, and an InPlaceUpdateFallback event reports why.
+	//
+	// +kubebuilder:default=Recreate
+	// +kubebuilder:validation:Enum={Recreate,InPlace}
+	// +optional
+	UpdateMethod UpdateMethod `json:"updateMethod,omitempty"`
+
+	// ProgressDeadlineSeconds is the maximum time for a ServingGroup or Role instance updated in place to become ready on the target image.
+	// After it passes, Pods that are not ready follow the RecoveryPolicy.
+	// It only applies to in-place updates, and defaults to 1800 seconds.
+	// +kubebuilder:validation:Minimum=60
+	// +optional
+	ProgressDeadlineSeconds *int32 `json:"progressDeadlineSeconds,omitempty"`
+
 	// RollingUpdateConfiguration configures ServingGroupRollingUpdate.
 	// It must not be set when type is RoleRollingUpdate; configure maxUnavailable
-	// and partition on each Role instead.
+	// maxSurge, and partition on each Role instead.
 	// +optional
 	RollingUpdateConfiguration *RollingUpdateConfiguration `json:"rollingUpdateConfiguration,omitempty"`
+
+	// EvictionStrategy defines the protection policy during node eviction.
+	// +optional
+	EvictionStrategy *EvictionStrategySpec `json:"evictionStrategy,omitempty"`
+}
+
+// ProtectionLevelType defines the level of protection during eviction.
+type ProtectionLevelType string
+
+const (
+	// ProtectionLevelServingGroup guarantees that the number of ready ServingGroups is not below the threshold.
+	ProtectionLevelServingGroup ProtectionLevelType = "ServingGroup"
+	// ProtectionLevelRole guarantees that the number of ready instances for each role is not below the threshold.
+	ProtectionLevelRole ProtectionLevelType = "Role"
+)
+
+// EvictionStrategySpec defines the protection policy during node eviction.
+type EvictionStrategySpec struct {
+	// ProtectionLevel defines the protection level: ServingGroup or Role.
+	// - ServingGroup: guarantees that the number of ready ServingGroups is not below the threshold.
+	// - Role: guarantees that the number of ready instances for each role is not below the threshold.
+	//
+	// +kubebuilder:default=ServingGroup
+	// +kubebuilder:validation:Enum={ServingGroup,Role}
+	ProtectionLevel ProtectionLevelType `json:"protectionLevel"`
+
+	// MinAvailable defines the minimum number of available ServingGroup instances.
+	// It is used only when protectionLevel is ServingGroup.
+	// It can be an absolute number (ex: 3) or a percentage of total instances (ex: 80%).
+	MinAvailable *intstr.IntOrString `json:"minAvailable,omitempty"`
+
+	// RoleMinAvailable defines role-specific minimum available role instances.
+	// It is used only when protectionLevel is Role. Map keys must match names in spec.template.roles.
+	// If a role is absent from this map, it is not protected by the eviction budget.
+	// Values can be absolute numbers (ex: 3) or percentages of total role instances (ex: 80%).
+	// +optional
+	RoleMinAvailable map[string]intstr.IntOrString `json:"roleMinAvailable,omitempty"`
 }
 
 // RolloutStrategyType defines the strategy to use to update replicas.
@@ -177,6 +232,17 @@ const (
 	RoleRollingUpdate RolloutStrategyType = "RoleRollingUpdate"
 )
 
+// UpdateMethod defines how outdated Pods are moved to the desired revision.
+type UpdateMethod string
+
+const (
+	// RecreateUpdateMethod deletes outdated Pods and creates new ones.
+	RecreateUpdateMethod UpdateMethod = "Recreate"
+
+	// InPlaceUpdateMethod patches container images on existing Pods when possible, and recreates them otherwise.
+	InPlaceUpdateMethod UpdateMethod = "InPlace"
+)
+
 // RollingUpdateConfiguration defines availability and partition settings for
 // the rollout granularity where it is configured.
 type RollingUpdateConfiguration struct {
@@ -185,10 +251,20 @@ type RollingUpdateConfiguration struct {
 	// 5) or a percentage (for example, 10%). A percentage is calculated from
 	// ModelServing replicas for ServingGroupRollingUpdate and from the
 	// corresponding Role's replicas for RoleRollingUpdate, then rounded down.
-	// The value must not resolve to 0. Defaults to 1.
+	// It may resolve to 0 only when MaxSurge resolves above 0. Defaults to 1.
 	// +kubebuilder:validation:XIntOrString
 	// +kubebuilder:default=1
 	MaxUnavailable *intstr.IntOrString `json:"maxUnavailable,omitempty"`
+
+	// MaxSurge is the maximum number of resources that may be created above
+	// the desired replica count during an update. It can be an absolute number
+	// (for example, 1) or a percentage (for example, 25%). A percentage is
+	// calculated from ModelServing replicas for ServingGroupRollingUpdate and
+	// from the corresponding Role's replicas for RoleRollingUpdate, then rounded
+	// up. It defaults to 0.
+	// +kubebuilder:validation:XIntOrString
+	// +optional
+	MaxSurge *intstr.IntOrString `json:"maxSurge,omitempty"`
 
 	// Partition protects the first N existing replicas in ascending ordinal order
 	// from updates. The remaining replicas are eligible for rolling update.

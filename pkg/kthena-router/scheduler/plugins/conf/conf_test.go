@@ -112,6 +112,58 @@ func TestLoadSchedulerConfigRejectsInvalidLeastLatencyWeight(t *testing.T) {
 	}
 }
 
+func TestLoadSchedulerConfigRejectsNonPositiveScoreWeight(t *testing.T) {
+	tt := []struct {
+		name       string
+		weightLine string
+		wantErr    bool
+	}{
+		{name: "weight omitted", weightLine: "", wantErr: true},
+		{name: "weight zero", weightLine: "        weight: 0", wantErr: true},
+		{name: "weight negative", weightLine: "        weight: -1", wantErr: true},
+		{name: "weight set", weightLine: "        weight: 3", wantErr: false},
+	}
+
+	for _, tc := range tt {
+		t.Run(tc.name, func(t *testing.T) {
+			configPath := filepath.Join(t.TempDir(), "routerConfiguration.yaml")
+			config := fmt.Sprintf(`scheduler:
+  plugins:
+    Score:
+      enabled:
+      - name: least-request
+%s
+`, tc.weightLine)
+			if err := os.WriteFile(configPath, []byte(config), 0o600); err != nil {
+				t.Fatalf("write router configuration: %v", err)
+			}
+
+			routerConfig, err := ParseRouterConfig(configPath)
+			if err != nil {
+				t.Fatalf("parse router configuration: %v", err)
+			}
+			scorePluginMap, _, _, err := LoadSchedulerConfig(&routerConfig.Scheduler)
+			if tc.wantErr {
+				// A non-positive weight leaves the plugin enabled but drops its scores
+				// from pod selection, so the configuration is rejected rather than guessed at.
+				if err == nil {
+					t.Fatalf("expected an error, got weights %v", scorePluginMap)
+				}
+				if !strings.Contains(err.Error(), "must set a weight greater than 0") {
+					t.Errorf("unexpected error %q", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("load scheduler configuration: %v", err)
+			}
+			if got := scorePluginMap["least-request"]; got != 3 {
+				t.Errorf("expected weight 3, got %d", got)
+			}
+		})
+	}
+}
+
 func TestParseRouterConfigRejectsNonScalarPluginName(t *testing.T) {
 	configPath := filepath.Join(t.TempDir(), "routerConfiguration.yaml")
 	config := `scheduler:
@@ -205,6 +257,52 @@ func TestHandleRandomPluginConflicts(t *testing.T) {
 				if _, exists := result["random"]; exists {
 					t.Errorf("Random plugin should be removed when configured with other score plugins")
 				}
+			}
+		})
+	}
+}
+
+func TestLoadSchedulerConfigRejectsNegativeMaxWaitingRequests(t *testing.T) {
+	tt := []struct {
+		name    string
+		value   string
+		wantErr bool
+	}{
+		{name: "negative", value: "-1", wantErr: true},
+		{name: "large negative", value: "-100", wantErr: true},
+		{name: "zero keeps the default", value: "0", wantErr: false},
+		{name: "positive", value: "4", wantErr: false},
+	}
+
+	for _, tc := range tt {
+		t.Run(tc.name, func(t *testing.T) {
+			configPath := filepath.Join(t.TempDir(), "routerConfiguration.yaml")
+			config := fmt.Sprintf(`scheduler:
+  pluginConfig:
+    - name: least-request
+      args:
+        maxWaitingRequests: %s
+`, tc.value)
+			if err := os.WriteFile(configPath, []byte(config), 0o600); err != nil {
+				t.Fatalf("write router configuration: %v", err)
+			}
+
+			routerConfig, err := ParseRouterConfig(configPath)
+			if err != nil {
+				t.Fatalf("parse router configuration: %v", err)
+			}
+			_, _, _, err = LoadSchedulerConfig(&routerConfig.Scheduler)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected maxWaitingRequests %q to be rejected", tc.value)
+				}
+				if !strings.Contains(err.Error(), "must not be negative") {
+					t.Errorf("unexpected error %q", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("load scheduler configuration: %v", err)
 			}
 		})
 	}

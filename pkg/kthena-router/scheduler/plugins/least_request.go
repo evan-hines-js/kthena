@@ -17,9 +17,10 @@ limitations under the License.
 package plugins
 
 import (
+	"fmt"
 	"math"
+	"slices"
 
-	"istio.io/istio/pkg/slices"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/klog/v2"
 	"sigs.k8s.io/yaml"
@@ -45,6 +46,25 @@ type LeastRequestArgs struct {
 	MaxWaitingRequests int `yaml:"maxWaitingRequests,omitempty"`
 }
 
+// ValidateLeastRequestArgs validates least-request plugin arguments supplied
+// through router configuration.
+func ValidateLeastRequestArgs(pluginArg runtime.RawExtension) error {
+	if len(pluginArg.Raw) == 0 {
+		return nil
+	}
+
+	var leastRequestArgs LeastRequestArgs
+	if err := yaml.Unmarshal(pluginArg.Raw, &leastRequestArgs); err != nil {
+		return fmt.Errorf("unmarshal least-request arguments: %w", err)
+	}
+
+	if leastRequestArgs.MaxWaitingRequests < 0 {
+		return fmt.Errorf("maxWaitingRequests must not be negative, got %d",
+			leastRequestArgs.MaxWaitingRequests)
+	}
+	return nil
+}
+
 func NewLeastRequest(pluginArg runtime.RawExtension) *LeastRequest {
 	var leastRequestArgs LeastRequestArgs
 	if pluginArg.Raw == nil || yaml.Unmarshal(pluginArg.Raw, &leastRequestArgs) != nil {
@@ -53,7 +73,7 @@ func NewLeastRequest(pluginArg runtime.RawExtension) *LeastRequest {
 			MaxWaitingRequests: 10,
 		}
 	}
-	if leastRequestArgs.MaxWaitingRequests == 0 {
+	if leastRequestArgs.MaxWaitingRequests <= 0 {
 		leastRequestArgs.MaxWaitingRequests = 10
 	}
 
@@ -68,10 +88,10 @@ func (l *LeastRequest) Name() string {
 }
 
 func (l *LeastRequest) Filter(ctx *framework.Context, pods []*datastore.PodInfo) []*datastore.PodInfo {
-	return slices.FilterInPlace(pods, func(info *datastore.PodInfo) bool {
+	return slices.DeleteFunc(pods, func(info *datastore.PodInfo) bool {
 		// Filter on engine-reported waiting queue: catches backlog the router
 		// cannot observe (requests already inside the engine but not yet running).
-		return info.GetRequestWaitingNum() < float64(l.maxWaitingRequests)
+		return info.GetRequestWaitingNum() >= float64(l.maxWaitingRequests)
 	})
 }
 
@@ -103,7 +123,9 @@ func (l *LeastRequest) Score(ctx *framework.Context, pods []*datastore.PodInfo) 
 		}
 	}
 
-	// Normalise to [0, 100]: the least-loaded pod gets 100.
+	// Normalise to [0, 100] against maxScore (truncate to int): when
+	// maxScore > 0, the most-loaded pod gets 0 and a pod with base 0 gets 100;
+	// when maxScore == 0, all pods get 100.
 	for i, info := range pods {
 		score := 100.0
 		if maxScore > 0 {

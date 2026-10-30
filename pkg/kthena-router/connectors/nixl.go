@@ -18,12 +18,14 @@ package connectors
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"maps"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"k8s.io/klog/v2"
@@ -51,7 +53,8 @@ func (n *NIXLConnector) Name() string {
 }
 
 // Proxy executes the complete prefill-decode flow using NIXL for high-performance KV transfer
-func (n *NIXLConnector) Proxy(c *gin.Context, reqBody map[string]interface{}, prefillAddr, decodeAddr string, hooks *OnFlightHooks) (int, error) {
+func (n *NIXLConnector) Proxy(c *gin.Context, reqBody map[string]interface{}, prefillAddr, decodeAddr string, timeout time.Duration, hooks *OnFlightHooks) (int, error) {
+	rt := upstreamRoundTripper(c)
 	// Get metrics recorder from context
 	var metricsRecorder *metrics.RequestMetricsRecorder
 	if recorder, exists := c.Get("metricsRecorder"); exists {
@@ -62,7 +65,11 @@ func (n *NIXLConnector) Proxy(c *gin.Context, reqBody map[string]interface{}, pr
 
 	req := c.Request
 	prefillBody := cloneReqBody(reqBody)
-	n.prefillRequest = n.buildPrefillRequest(req, prefillBody)
+	var buildErr error
+	n.prefillRequest, buildErr = n.buildPrefillRequest(c, req, prefillBody)
+	if buildErr != nil {
+		return 0, &NonRetryableError{Err: fmt.Errorf("failed to build prefill request: %w", buildErr)}
+	}
 	decodeBody := cloneReqBody(reqBody)
 	n.decodeRequestBody = AddTokenUsage(c, decodeBody)
 
@@ -76,7 +83,7 @@ func (n *NIXLConnector) Proxy(c *gin.Context, reqBody map[string]interface{}, pr
 	}
 
 	// 1. send prefill request
-	kvTransferParams, err := n.prefill(n.prefillRequest, prefillAddr)
+	kvTransferParams, err := n.prefill(n.prefillRequest, prefillAddr, timeout, rt)
 
 	if hooks != nil && hooks.DecrPrefill != nil {
 		hooks.DecrPrefill()
@@ -94,6 +101,12 @@ func (n *NIXLConnector) Proxy(c *gin.Context, reqBody map[string]interface{}, pr
 		return 0, err
 	}
 
+	// 2. send decode request
+	decodeReq, buildErr := n.buildDecodeRequest(c, n.decodeRequestBody, kvTransferParams)
+	if buildErr != nil {
+		return 0, &NonRetryableError{Err: fmt.Errorf("failed to build decode request: %w", buildErr)}
+	}
+
 	// --- Decode phase ---
 	if metricsRecorder != nil {
 		metricsRecorder.StartDecodePhase()
@@ -103,9 +116,7 @@ func (n *NIXLConnector) Proxy(c *gin.Context, reqBody map[string]interface{}, pr
 		hooks.IncrDecode()
 	}
 
-	// 2. send decode request
-	decodeReq := n.buildDecodeRequest(c, n.decodeRequestBody, kvTransferParams)
-	result, decodeErr := n.decode(c, decodeReq, decodeAddr)
+	result, decodeErr := n.decode(c, decodeReq, decodeAddr, timeout, rt)
 
 	if hooks != nil && hooks.DecrDecode != nil {
 		hooks.DecrDecode()
@@ -123,13 +134,19 @@ func (n *NIXLConnector) Proxy(c *gin.Context, reqBody map[string]interface{}, pr
 }
 
 // prefill send prefill request, returns kv_transfer_params
-func (n *NIXLConnector) prefill(req *http.Request, prefillAddr string) (interface{}, error) {
+func (n *NIXLConnector) prefill(req *http.Request, prefillAddr string, timeout time.Duration, rt http.RoundTripper) (interface{}, error) {
 	req.URL.Host = prefillAddr
 	req.URL.Scheme = "http"
 	klog.V(4).Infof("%s prefill: sending to %s", n.name, req.URL.String())
 
-	// Send prefill request
-	resp, err := http.DefaultTransport.RoundTrip(req)
+	// NIXL returns connector setup metadata in the response body, so the timeout
+	// covers the body read. Decode response bodies remain unbounded.
+	if timeout > 0 {
+		ctx, cancel := context.WithTimeout(req.Context(), timeout)
+		defer cancel()
+		req = req.WithContext(ctx)
+	}
+	resp, err := rt.RoundTrip(req)
 	if err != nil {
 		return nil, err
 	}
@@ -155,24 +172,23 @@ func (n *NIXLConnector) prefill(req *http.Request, prefillAddr string) (interfac
 	return kvTransferParams, nil
 }
 
-func (n *NIXLConnector) buildDecodeRequest(c *gin.Context, reqBody map[string]interface{}, kvTransferParams interface{}) *http.Request {
+func (n *NIXLConnector) buildDecodeRequest(c *gin.Context, reqBody map[string]interface{}, kvTransferParams interface{}) (*http.Request, error) {
 	reqBody["kv_transfer_params"] = kvTransferParams
 	body, err := json.Marshal(reqBody)
 	if err != nil {
-		return nil
+		return nil, fmt.Errorf("failed to marshal decode request body: %w", err)
 	}
 
-	// build request
 	reqCopy := c.Request.Clone(c.Request.Context())
 	reqCopy.URL.Scheme = "http"
 	reqCopy.Body = io.NopCloser(bytes.NewBuffer(body))
 	reqCopy.ContentLength = int64(len(body))
 
-	return reqCopy
+	return reqCopy, nil
 }
 
 // decode send decode request with streaming response
-func (n *NIXLConnector) decode(c *gin.Context, req *http.Request, decodeAddr string) (int, error) {
+func (n *NIXLConnector) decode(c *gin.Context, req *http.Request, decodeAddr string, timeout time.Duration, rt http.RoundTripper) (int, error) {
 	// Set kv_transfer_params from prefill response
 	req.URL.Host = decodeAddr
 	req.URL.Scheme = "http"
@@ -180,7 +196,7 @@ func (n *NIXLConnector) decode(c *gin.Context, req *http.Request, decodeAddr str
 	klog.V(4).Infof("%s decode: sending to %s", n.name, req.URL.String())
 
 	// Use decoderProxy to handle the decode response with proper streaming
-	return decoderProxy(c, req)
+	return decoderProxy(c, req, timeout, rt)
 }
 
 func cloneReqBody(reqBody map[string]interface{}) map[string]interface{} {
@@ -190,9 +206,9 @@ func cloneReqBody(reqBody map[string]interface{}) map[string]interface{} {
 	return clone
 }
 
-func (n *NIXLConnector) buildPrefillRequest(req *http.Request, reqBody map[string]interface{}) *http.Request {
+func (n *NIXLConnector) buildPrefillRequest(c *gin.Context, req *http.Request, reqBody map[string]interface{}) (*http.Request, error) {
 	// Prepare the body for a generic prefill request.
-	preparePrefillBody(reqBody)
+	preparePrefillBody(reqBody, responsesPrefillPath(c, req))
 
 	// Add NIXL-specific parameters for KV cache transfer.
 	reqBody["kv_transfer_params"] = &KVTransferParams{
@@ -202,8 +218,7 @@ func (n *NIXLConnector) buildPrefillRequest(req *http.Request, reqBody map[strin
 
 	body, err := json.Marshal(reqBody)
 	if err != nil {
-		klog.Errorf("Failed to marshal prefill request body: %v", err)
-		return nil
+		return nil, fmt.Errorf("failed to marshal prefill request body: %w", err)
 	}
 
 	prefillReq := req.Clone(req.Context())
@@ -211,5 +226,5 @@ func (n *NIXLConnector) buildPrefillRequest(req *http.Request, reqBody map[strin
 	prefillReq.Body = io.NopCloser(bytes.NewBuffer(body))
 	prefillReq.ContentLength = int64(len(body))
 
-	return prefillReq
+	return prefillReq, nil
 }

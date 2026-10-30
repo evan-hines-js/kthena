@@ -260,7 +260,7 @@ type AutoscalingPolicyList struct {
 //	metricSources:
 //	  gpu_cache_usage:
 //	    pod:
-//	      name: vllm:gpu_cache_usage_perc
+//	      name: vllm:kv_cache_usage_perc
 //	      uri: /metrics
 //	      port: 8000
 //
@@ -302,7 +302,7 @@ type MetricSource struct {
 type PodMetricSource struct {
 	// Name is the Prometheus metric name matched against labels in the pod's scraped output.
 	// Defaults to the policy metric key when omitted.
-	// For example, set it to "vllm:gpu_cache_usage_perc" to read that exact series.
+	// For example, set it to "vllm:kv_cache_usage_perc" to read that exact series.
 	// +optional
 	Name string `json:"name,omitempty"`
 	// Uri defines the HTTP path where metrics are exposed (e.g., "/metrics").
@@ -400,6 +400,8 @@ type Target struct {
 //	        prometheus:
 //	          serverURL: http://prometheus.monitoring.svc:9090
 //	          query: sum(rate(http_requests_total[2m]))
+//
+// +kubebuilder:validation:XValidation:rule="self.minReplicas <= self.maxReplicas",message="minReplicas must be <= maxReplicas"
 type HomogeneousTarget struct {
 	// Target defines the object to be monitored and scaled.
 	Target Target `json:"target,omitempty"`
@@ -462,6 +464,8 @@ type HeterogeneousTarget struct {
 //	  targetRef:
 //	    kind: ModelServing
 //	    name: llama-h100
+//
+// +kubebuilder:validation:XValidation:rule="self.minReplicas <= self.maxReplicas",message="minReplicas must be <= maxReplicas"
 type HeterogeneousTargetParam struct {
 	// Target defines the scaling instance configuration for this deployment type.
 	Target Target `json:"target,omitempty"`
@@ -506,6 +510,7 @@ type DisaggregatedTarget struct {
 }
 
 // RoleScalingParam defines the scaling configuration for one role.
+// +kubebuilder:validation:XValidation:rule="self.minReplicas <= self.maxReplicas",message="minReplicas must be <= maxReplicas"
 type RoleScalingParam struct {
 	// MinReplicas defines the minimum number of replicas for this role.
 	// +kubebuilder:validation:Minimum=0
