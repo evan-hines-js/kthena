@@ -1,7 +1,8 @@
+{{- if .Values.kthenaRouter.enabled }}
 apiVersion: v1
 kind: Service
 metadata:
-  name: kthena-router
+  name: {{ include "kthena.router.prefix" . }}router
   namespace: {{ .Release.Namespace }}
   labels:
     app.kubernetes.io/component: kthena-router
@@ -19,7 +20,7 @@ spec:
 apiVersion: v1
 kind: Service
 metadata:
-  name: kthena-router-metrics
+  name: {{ include "kthena.router.prefix" . }}router-metrics
   namespace: {{ .Release.Namespace }}
   labels:
     app.kubernetes.io/component: kthena-router-metrics
@@ -34,11 +35,11 @@ spec:
       name: metrics
   type: ClusterIP
 ---
-{{- if and .Values.kthenaRouter.enabled .Values.kthenaRouter.webhook.enabled }}
+{{- if .Values.kthenaRouter.webhook.enabled }}
 apiVersion: v1
 kind: Service
 metadata:
-  name: kthena-router-webhook
+  name: {{ include "kthena.router.webhookService" . }}
   namespace: {{ .Release.Namespace }}
   labels:
     app.kubernetes.io/component: kthena-router
@@ -52,4 +53,5 @@ spec:
       targetPort: {{ .Values.kthenaRouter.webhook.port }}
       name: webhook
   type: ClusterIP
+{{- end }}
 {{- end }}

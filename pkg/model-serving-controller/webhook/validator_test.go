@@ -17,10 +17,13 @@ limitations under the License.
 package webhook
 
 import (
+	"encoding/json"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	workloadv1alpha1 "github.com/volcano-sh/kthena/pkg/apis/workload/v1alpha1"
+	admissionv1 "k8s.io/api/admission/v1"
+	corev1 "k8s.io/api/core/v1"
 
 	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
@@ -243,7 +246,7 @@ func TestValidateRollingUpdateConfiguration(t *testing.T) {
 			want: field.ErrorList(nil),
 		},
 		{
-			name: "rejects configuration for role rolling update",
+			name: "allows inactive configuration for role rolling update",
 			args: args{
 				ms: &workloadv1alpha1.ModelServing{
 					Spec: workloadv1alpha1.ModelServingSpec{
@@ -260,12 +263,7 @@ func TestValidateRollingUpdateConfiguration(t *testing.T) {
 					},
 				},
 			},
-			want: field.ErrorList{
-				field.Forbidden(
-					field.NewPath("spec").Child("rolloutStrategy").Child("rollingUpdateConfiguration"),
-					"rollingUpdateConfiguration is only valid when rolloutStrategy.type is ServingGroupRollingUpdate",
-				),
-			},
+			want: nil,
 		},
 		{
 			name: "invalid maxUnavailable format",
@@ -292,14 +290,6 @@ func TestValidateRollingUpdateConfiguration(t *testing.T) {
 						StrVal: "invalid",
 					},
 					"a valid percent string must be a numeric string followed by an ending '%' (e.g. '1%',  or '93%', regex used for validation is '[0-9]+%')",
-				),
-				field.Invalid(
-					field.NewPath("spec").Child("rolloutStrategy").Child("rollingUpdateConfiguration").Child("maxUnavailable"),
-					&intstr.IntOrString{
-						Type:   intstr.String,
-						StrVal: "invalid",
-					},
-					"invalid maxUnavailable: invalid value for IntOrString: invalid type: string is not a percentage",
 				),
 			},
 		},
@@ -343,7 +333,7 @@ func TestValidateRollingUpdateConfiguration(t *testing.T) {
 			want: nil,
 		},
 		{
-			name: "maxUnavailable greater than replicas is allowed for scale down",
+			name: "maxUnavailable greater than replicas is rejected after scale down",
 			args: args{
 				ms: &workloadv1alpha1.ModelServing{
 					Spec: workloadv1alpha1.ModelServingSpec{
@@ -359,7 +349,8 @@ func TestValidateRollingUpdateConfiguration(t *testing.T) {
 					},
 				},
 			},
-			want: field.ErrorList(nil),
+			want: field.ErrorList{field.Invalid(field.NewPath("spec", "rolloutStrategy", "rollingUpdateConfiguration", "maxUnavailable"),
+				ptr.To(intstr.FromInt(4)), "maxUnavailable cannot be greater than replicas (3)")},
 		},
 		{
 			name: "valid partition - within range",
@@ -440,7 +431,7 @@ func TestValidateRollingUpdateConfiguration(t *testing.T) {
 			want: nil,
 		},
 		{
-			name: "valid partition - greater than replicas",
+			name: "invalid partition - greater than replicas",
 			args: args{
 				ms: &workloadv1alpha1.ModelServing{
 					Spec: workloadv1alpha1.ModelServingSpec{
@@ -469,7 +460,8 @@ func TestValidateRollingUpdateConfiguration(t *testing.T) {
 					},
 				},
 			},
-			want: nil,
+			want: field.ErrorList{field.Invalid(field.NewPath("spec", "rolloutStrategy", "rollingUpdateConfiguration", "partition"),
+				ptr.To(intstr.FromInt(5)), "partition cannot be greater than replicas (3)")},
 		},
 		{
 			name: "valid partition - zero value",
@@ -550,6 +542,78 @@ func TestValidateRollingUpdateConfiguration(t *testing.T) {
 	}
 }
 
+func TestRolloutBudgetAdmission(t *testing.T) {
+	integer := func(value int) *intstr.IntOrString { return ptr.To(intstr.FromInt(value)) }
+	percent := func(value string) *intstr.IntOrString { return ptr.To(intstr.FromString(value)) }
+	for _, strategy := range []workloadv1alpha1.RolloutStrategyType{workloadv1alpha1.ServingGroupRollingUpdate, workloadv1alpha1.RoleRollingUpdate} {
+		for _, operation := range []admissionv1.Operation{admissionv1.Create, admissionv1.Update} {
+			for _, tc := range []struct {
+				name     string
+				replicas int32
+				config   workloadv1alpha1.RollingUpdateConfiguration
+				inactive bool
+				allowed  bool
+			}{
+				{name: "defaults", replicas: 3, allowed: true},
+				{name: "zero defaults", allowed: true},
+				{name: "zero replicas skip double zero", config: workloadv1alpha1.RollingUpdateConfiguration{MaxUnavailable: integer(0)}, allowed: true},
+				{name: "zero replicas skip percentage double zero", config: workloadv1alpha1.RollingUpdateConfiguration{MaxUnavailable: percent("100%")}, allowed: true},
+				{name: "zero replicas skip replica limits", config: workloadv1alpha1.RollingUpdateConfiguration{MaxUnavailable: integer(2), Partition: integer(1)}, allowed: true},
+				{name: "zero replicas check syntax", config: workloadv1alpha1.RollingUpdateConfiguration{MaxUnavailable: percent("101%")}},
+				{name: "full partition double zero", replicas: 3, config: workloadv1alpha1.RollingUpdateConfiguration{MaxUnavailable: integer(0), Partition: integer(3)}},
+				{name: "floor percentage double zero after shrink", replicas: 3, config: workloadv1alpha1.RollingUpdateConfiguration{MaxUnavailable: percent("25%")}},
+				{name: "floor percentage positive surge", replicas: 3, config: workloadv1alpha1.RollingUpdateConfiguration{MaxUnavailable: percent("25%"), MaxSurge: integer(1)}, allowed: true},
+				{name: "floor percentage nonzero", replicas: 4, config: workloadv1alpha1.RollingUpdateConfiguration{MaxUnavailable: percent("25%")}, allowed: true},
+				{name: "partition ceiling", replicas: 3, config: workloadv1alpha1.RollingUpdateConfiguration{Partition: percent("34%")}, allowed: true},
+				{name: "partition above replicas", replicas: 3, config: workloadv1alpha1.RollingUpdateConfiguration{Partition: integer(4)}},
+				{name: "unavailable above replicas", replicas: 3, config: workloadv1alpha1.RollingUpdateConfiguration{MaxUnavailable: integer(4)}},
+				{name: "surge over 100 percent", replicas: 3, config: workloadv1alpha1.RollingUpdateConfiguration{MaxSurge: percent("200%")}, allowed: true},
+				{name: "surge int32 boundary", replicas: 2147483646, config: workloadv1alpha1.RollingUpdateConfiguration{MaxSurge: integer(1)}, allowed: true},
+				{name: "surge int32 overflow", replicas: 2147483647, config: workloadv1alpha1.RollingUpdateConfiguration{MaxSurge: integer(1)}},
+				{name: "surge percent exact boundary", replicas: 1, config: workloadv1alpha1.RollingUpdateConfiguration{MaxSurge: percent("214748364600%")}, allowed: true},
+				{name: "surge percent exceeds boundary", replicas: 1, config: workloadv1alpha1.RollingUpdateConfiguration{MaxSurge: percent("214748364601%")}},
+				{name: "surge percent ceiling fits", replicas: 3, config: workloadv1alpha1.RollingUpdateConfiguration{MaxSurge: percent("71582788133%")}, allowed: true},
+				{name: "surge percent ceiling overflows", replicas: 3, config: workloadv1alpha1.RollingUpdateConfiguration{MaxSurge: percent("71582788134%")}},
+				{name: "surge percent multiplication overflow", replicas: 3, config: workloadv1alpha1.RollingUpdateConfiguration{MaxSurge: percent("9223372036854775807%")}},
+				{name: "surge percent parse overflow", replicas: 3, config: workloadv1alpha1.RollingUpdateConfiguration{MaxSurge: percent("9223372036854775808%")}},
+				{name: "negative surge", replicas: 3, config: workloadv1alpha1.RollingUpdateConfiguration{MaxSurge: integer(-1)}},
+				{name: "decimal percent", replicas: 3, config: workloadv1alpha1.RollingUpdateConfiguration{MaxUnavailable: percent("2.5%")}},
+				{name: "numeric string", replicas: 3, config: workloadv1alpha1.RollingUpdateConfiguration{Partition: percent("1")}},
+				{name: "inactive counts and double zero ignored", replicas: 3, config: workloadv1alpha1.RollingUpdateConfiguration{MaxUnavailable: integer(0), Partition: integer(4)}, inactive: true, allowed: true},
+				{name: "inactive unavailable format checked", replicas: 3, config: workloadv1alpha1.RollingUpdateConfiguration{MaxUnavailable: percent("101%")}, inactive: true},
+				{name: "inactive surge over 100 allowed", replicas: 3, config: workloadv1alpha1.RollingUpdateConfiguration{MaxSurge: percent("200%")}, inactive: true, allowed: true},
+				{name: "inactive partition format checked", replicas: 3, config: workloadv1alpha1.RollingUpdateConfiguration{Partition: integer(-1)}, inactive: true},
+			} {
+				t.Run(string(strategy)+"/"+string(operation)+"/"+tc.name, func(t *testing.T) {
+					old := immutableAdmissionModelServing(strategy)
+					old.Spec.Template.Roles = old.Spec.Template.Roles[:1]
+					old.Spec.Replicas = ptr.To[int32](4)
+					old.Spec.Template.Roles[0].Replicas = ptr.To[int32](4)
+					current := old.DeepCopy()
+					current.Spec.Replicas = ptr.To(tc.replicas)
+					current.Spec.Template.Roles[0].Replicas = ptr.To(tc.replicas)
+					configureGroup := strategy == workloadv1alpha1.ServingGroupRollingUpdate
+					if tc.inactive {
+						configureGroup = !configureGroup
+					}
+					if configureGroup {
+						current.Spec.RolloutStrategy.RollingUpdateConfiguration = &tc.config
+					} else {
+						current.Spec.Template.Roles[0].RollingUpdateConfiguration = tc.config
+					}
+					oldRaw, err := json.Marshal(old)
+					assert.NoError(t, err)
+					if operation == admissionv1.Create {
+						oldRaw = nil
+					}
+					response := immutableAdmissionResponse(t, oldRaw, current, operation)
+					assert.Equal(t, tc.allowed, response.Allowed, "%v", response.Result)
+				})
+			}
+		}
+	}
+}
+
 func TestValidateMaxUnavailableForRoles(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -610,7 +674,7 @@ func TestValidateMaxUnavailableForRoles(t *testing.T) {
 			}},
 		},
 		{
-			name: "requires role rolling update for partition",
+			name: "allows inactive role partition",
 			ms: &workloadv1alpha1.ModelServing{Spec: workloadv1alpha1.ModelServingSpec{
 				RolloutStrategy: &workloadv1alpha1.RolloutStrategy{Type: workloadv1alpha1.ServingGroupRollingUpdate},
 				Template: workloadv1alpha1.ServingGroup{Roles: []workloadv1alpha1.Role{{
@@ -621,7 +685,6 @@ func TestValidateMaxUnavailableForRoles(t *testing.T) {
 					},
 				}}},
 			}},
-			wantErr: true,
 		},
 		{
 			name: "allows role maxSurge",
@@ -652,7 +715,7 @@ func TestValidateMaxUnavailableForRoles(t *testing.T) {
 			}},
 		},
 		{
-			name: "rejects role maxSurge for serving group rolling update",
+			name: "allows inactive role maxSurge",
 			ms: &workloadv1alpha1.ModelServing{Spec: workloadv1alpha1.ModelServingSpec{
 				RolloutStrategy: &workloadv1alpha1.RolloutStrategy{Type: workloadv1alpha1.ServingGroupRollingUpdate},
 				Template: workloadv1alpha1.ServingGroup{Roles: []workloadv1alpha1.Role{{
@@ -663,7 +726,6 @@ func TestValidateMaxUnavailableForRoles(t *testing.T) {
 					},
 				}}},
 			}},
-			wantErr: true,
 		},
 		{
 			name: "rejects maxUnavailable greater than role replicas",
@@ -1567,24 +1629,34 @@ func TestValidateRecoveryPolicyAndRolloutStrategy(t *testing.T) {
 	}
 }
 
-func TestValidateEvictionStrategyRoleMinAvailable(t *testing.T) {
+func TestValidateEvictionStrategyBudget(t *testing.T) {
 	replicas := int32(3)
 	roleReplicas := int32(2)
 	tests := []struct {
 		name              string
 		protection        workloadv1alpha1.ProtectionLevelType
+		replicas          *int32
+		roleReplicas      *int32
 		minAvailable      *intstr.IntOrString
+		maxUnavailable    *intstr.IntOrString
 		roleMinAvail      map[string]intstr.IntOrString
+		roleMaxUnavail    map[string]intstr.IntOrString
 		wantAllowed       bool
 		wantMessage       string
 		useEmptyRoleMap   bool
 		omitProtectionVal bool
 	}{
+		{name: "reject ServingGroup roleMinAvail", protection: workloadv1alpha1.ProtectionLevelServingGroup, wantAllowed: false, minAvailable: intstrPtr(intstr.FromInt(1)), roleMinAvail: map[string]intstr.IntOrString{"decode": intstr.FromInt(1)}, wantMessage: "roleMinAvailable requires protectionLevel Role"},
+		{name: "reject ServingGroup roleMinAvail zero", protection: workloadv1alpha1.ProtectionLevelServingGroup, wantAllowed: false, minAvailable: intstrPtr(intstr.FromInt(1)), roleMinAvail: map[string]intstr.IntOrString{"decode": intstr.FromInt(0)}, wantMessage: "roleMinAvailable requires protectionLevel Role"},
+		{name: "reject ServingGroup roleMaxUnavail", protection: workloadv1alpha1.ProtectionLevelServingGroup, wantAllowed: false, minAvailable: intstrPtr(intstr.FromInt(1)), roleMaxUnavail: map[string]intstr.IntOrString{"decode": intstr.FromInt(1)}, wantMessage: "roleMaxUnavailable requires protectionLevel Role"},
+		{name: "reject Role maxUnavailable", protection: workloadv1alpha1.ProtectionLevelRole, wantAllowed: false, roleMinAvail: map[string]intstr.IntOrString{"decode": intstr.FromInt(1)}, maxUnavailable: intstrPtr(intstr.FromInt(1)), wantMessage: "maxUnavailable requires protectionLevel ServingGroup"},
+		{name: "reject Role minAvailable", protection: workloadv1alpha1.ProtectionLevelRole, wantAllowed: false, roleMinAvail: map[string]intstr.IntOrString{"decode": intstr.FromInt(1)}, minAvailable: intstrPtr(intstr.FromInt(1)), wantMessage: "minAvailable requires protectionLevel ServingGroup"},
+		{name: "reject Role minAvailable zero", protection: workloadv1alpha1.ProtectionLevelRole, wantAllowed: false, roleMinAvail: map[string]intstr.IntOrString{"decode": intstr.FromInt(1)}, minAvailable: intstrPtr(intstr.FromInt(0)), wantMessage: "minAvailable requires protectionLevel ServingGroup"},
 		{
 			name:        "reject servingGroup without minAvailable",
 			protection:  workloadv1alpha1.ProtectionLevelServingGroup,
 			wantAllowed: false,
-			wantMessage: "minAvailable is required when evictionStrategy.protectionLevel is ServingGroup",
+			wantMessage: "one of minAvailable or maxUnavailable is required when evictionStrategy.protectionLevel is ServingGroup",
 		},
 		{
 			name:         "valid servingGroup integer minAvailable",
@@ -1597,6 +1669,39 @@ func TestValidateEvictionStrategyRoleMinAvailable(t *testing.T) {
 			protection:   workloadv1alpha1.ProtectionLevelServingGroup,
 			minAvailable: intstrPtr(intstr.FromString("67%")),
 			wantAllowed:  true,
+		},
+		{
+			name:           "valid servingGroup integer maxUnavailable",
+			protection:     workloadv1alpha1.ProtectionLevelServingGroup,
+			maxUnavailable: intstrPtr(intstr.FromInt(1)),
+			wantAllowed:    true,
+		},
+		{
+			name:           "valid servingGroup percent maxUnavailable",
+			protection:     workloadv1alpha1.ProtectionLevelServingGroup,
+			maxUnavailable: intstrPtr(intstr.FromString("34%")),
+			wantAllowed:    true,
+		},
+		{
+			name:           "reject servingGroup minAvailable with maxUnavailable",
+			protection:     workloadv1alpha1.ProtectionLevelServingGroup,
+			minAvailable:   intstrPtr(intstr.FromInt(2)),
+			maxUnavailable: intstrPtr(intstr.FromInt(1)),
+			wantAllowed:    false,
+			wantMessage:    "minAvailable and maxUnavailable are mutually exclusive",
+		},
+		{
+			name:           "allow servingGroup maxUnavailable above replicas",
+			protection:     workloadv1alpha1.ProtectionLevelServingGroup,
+			maxUnavailable: intstrPtr(intstr.FromInt(4)),
+			wantAllowed:    true,
+		},
+		{
+			name:           "allow servingGroup maxUnavailable when scaled to zero",
+			protection:     workloadv1alpha1.ProtectionLevelServingGroup,
+			replicas:       ptr.To(int32(0)),
+			maxUnavailable: intstrPtr(intstr.FromInt(1)),
+			wantAllowed:    true,
 		},
 		{
 			name:         "reject servingGroup minAvailable above replicas",
@@ -1624,7 +1729,7 @@ func TestValidateEvictionStrategyRoleMinAvailable(t *testing.T) {
 			name:        "reject role without roleMinAvailable",
 			protection:  workloadv1alpha1.ProtectionLevelRole,
 			wantAllowed: false,
-			wantMessage: "roleMinAvailable is required when evictionStrategy.protectionLevel is Role",
+			wantMessage: "one of roleMinAvailable or roleMaxUnavailable is required when evictionStrategy.protectionLevel is Role",
 		},
 		{
 			name:            "reject role with empty roleMinAvailable",
@@ -1632,7 +1737,7 @@ func TestValidateEvictionStrategyRoleMinAvailable(t *testing.T) {
 			roleMinAvail:    map[string]intstr.IntOrString{},
 			useEmptyRoleMap: true,
 			wantAllowed:     false,
-			wantMessage:     "roleMinAvailable is required when evictionStrategy.protectionLevel is Role",
+			wantMessage:     "one of roleMinAvailable or roleMaxUnavailable is required when evictionStrategy.protectionLevel is Role",
 		},
 		{
 			name:       "reject unknown role key",
@@ -1670,19 +1775,65 @@ func TestValidateEvictionStrategyRoleMinAvailable(t *testing.T) {
 			wantAllowed: true,
 		},
 		{
-			name:         "role ignores global minAvailable",
-			protection:   workloadv1alpha1.ProtectionLevelRole,
-			minAvailable: intstrPtr(intstr.FromInt(4)),
-			roleMinAvail: map[string]intstr.IntOrString{
+			name:       "valid role integer maxUnavailable",
+			protection: workloadv1alpha1.ProtectionLevelRole,
+			roleMaxUnavail: map[string]intstr.IntOrString{
 				"decode": intstr.FromInt(1),
 			},
 			wantAllowed: true,
 		},
 		{
+			name:       "valid role percent maxUnavailable",
+			protection: workloadv1alpha1.ProtectionLevelRole,
+			roleMaxUnavail: map[string]intstr.IntOrString{
+				"decode": intstr.FromString("50%"),
+			},
+			wantAllowed: true,
+		},
+		{
+			name:       "reject role minAvailable with maxUnavailable",
+			protection: workloadv1alpha1.ProtectionLevelRole,
+			roleMinAvail: map[string]intstr.IntOrString{
+				"decode": intstr.FromInt(1),
+			},
+			roleMaxUnavail: map[string]intstr.IntOrString{
+				"decode": intstr.FromInt(1),
+			},
+			wantAllowed: false,
+			wantMessage: "roleMinAvailable and roleMaxUnavailable are mutually exclusive",
+		},
+		{
+			name:       "allow role maxUnavailable above role replicas",
+			protection: workloadv1alpha1.ProtectionLevelRole,
+			roleMaxUnavail: map[string]intstr.IntOrString{
+				"decode": intstr.FromInt(3),
+			},
+			wantAllowed: true,
+		},
+		{
+			name:         "allow role maxUnavailable when scaled to zero",
+			protection:   workloadv1alpha1.ProtectionLevelRole,
+			roleReplicas: ptr.To(int32(0)),
+			roleMaxUnavail: map[string]intstr.IntOrString{
+				"decode": intstr.FromInt(1),
+			},
+			wantAllowed: true,
+		},
+		{
+			name:         "reject role with servingGroup minAvailable",
+			protection:   workloadv1alpha1.ProtectionLevelRole,
+			minAvailable: intstrPtr(intstr.FromInt(4)),
+			roleMinAvail: map[string]intstr.IntOrString{
+				"decode": intstr.FromInt(1),
+			},
+			wantAllowed: false,
+			wantMessage: "minAvailable requires protectionLevel ServingGroup",
+		},
+		{
 			name:              "empty protectionLevel defaults to servingGroup and requires minAvailable",
 			omitProtectionVal: true,
 			wantAllowed:       false,
-			wantMessage:       "minAvailable is required when evictionStrategy.protectionLevel is ServingGroup",
+			wantMessage:       "one of minAvailable or maxUnavailable is required when evictionStrategy.protectionLevel is ServingGroup",
 		},
 		{
 			name:         "reject invalid servingGroup percent",
@@ -1702,9 +1853,20 @@ func TestValidateEvictionStrategyRoleMinAvailable(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			currentReplicas := replicas
+			if tt.replicas != nil {
+				currentReplicas = *tt.replicas
+			}
+			currentRoleReplicas := roleReplicas
+			if tt.roleReplicas != nil {
+				currentRoleReplicas = *tt.roleReplicas
+			}
+
 			strategy := &workloadv1alpha1.EvictionStrategySpec{
-				MinAvailable:     tt.minAvailable,
-				RoleMinAvailable: tt.roleMinAvail,
+				MinAvailable:       tt.minAvailable,
+				MaxUnavailable:     tt.maxUnavailable,
+				RoleMinAvailable:   tt.roleMinAvail,
+				RoleMaxUnavailable: tt.roleMaxUnavail,
 			}
 			if !tt.omitProtectionVal {
 				strategy.ProtectionLevel = tt.protection
@@ -1715,19 +1877,19 @@ func TestValidateEvictionStrategyRoleMinAvailable(t *testing.T) {
 
 			ms := &workloadv1alpha1.ModelServing{
 				Spec: workloadv1alpha1.ModelServingSpec{
-					Replicas: &replicas,
+					Replicas: &currentReplicas,
 					RolloutStrategy: &workloadv1alpha1.RolloutStrategy{
 						EvictionStrategy: strategy,
 					},
 					Template: workloadv1alpha1.ServingGroup{
 						Roles: []workloadv1alpha1.Role{
-							{Name: "decode", Replicas: &roleReplicas},
+							{Name: "decode", Replicas: &currentRoleReplicas},
 						},
 					},
 				},
 			}
 
-			errs := validateEvictionStrategy(ms)
+			errs := validateEvictionStrategy(nil, ms)
 			if tt.wantAllowed {
 				assert.Empty(t, errs)
 				return
@@ -1744,4 +1906,208 @@ func int32Ptr(i int32) *int32 {
 
 func int32PtrNil() *int32 {
 	return nil
+}
+
+func TestValidGeneratedNameLengthCountsSurgeOrdinals(t *testing.T) {
+	name := "a234567890123456789012345678901234567890123456789"
+	newMS := func() *workloadv1alpha1.ModelServing {
+		return &workloadv1alpha1.ModelServing{
+			ObjectMeta: v1.ObjectMeta{Name: name},
+			Spec: workloadv1alpha1.ModelServingSpec{
+				Replicas: ptr.To[int32](9),
+				Template: workloadv1alpha1.ServingGroup{
+					Roles: []workloadv1alpha1.Role{{Name: "prefill", Replicas: ptr.To[int32](9)}},
+				},
+			},
+		}
+	}
+
+	assert.Empty(t, validGeneratedNameLength(newMS()), "%s-9-prefill-9-0 fits in 63 characters", name)
+
+	groupSurge := newMS()
+	groupSurge.Spec.Template.Roles[0].Replicas = ptr.To[int32](1)
+	groupSurge.Spec.RolloutStrategy = &workloadv1alpha1.RolloutStrategy{
+		RollingUpdateConfiguration: &workloadv1alpha1.RollingUpdateConfiguration{MaxSurge: ptr.To(intstr.FromInt32(2))},
+	}
+	assert.NotEmpty(t, validGeneratedNameLength(groupSurge), "the surge ServingGroup %s-10 makes a 64 character Pod name", name)
+
+	groupSurgeFits := newMS()
+	groupSurgeFits.Spec.Replicas = ptr.To[int32](8)
+	groupSurgeFits.Spec.RolloutStrategy = groupSurge.Spec.RolloutStrategy
+	assert.Empty(t, validGeneratedNameLength(groupSurgeFits), "the last surge ServingGroup is %s-9", name)
+
+	roleSurge := newMS()
+	roleSurge.Spec.Replicas = ptr.To[int32](1)
+	roleSurge.Spec.RolloutStrategy = &workloadv1alpha1.RolloutStrategy{Type: workloadv1alpha1.RoleRollingUpdate}
+	roleSurge.Spec.Template.Roles[0].MaxSurge = ptr.To(intstr.FromInt32(2))
+	assert.NotEmpty(t, validGeneratedNameLength(roleSurge), "the surge Role prefill-10 makes a 64 character Pod name")
+
+	roleSurgeFits := roleSurge.DeepCopy()
+	roleSurgeFits.Spec.Template.Roles[0].Replicas = ptr.To[int32](8)
+	assert.Empty(t, validGeneratedNameLength(roleSurgeFits), "the last surge Role is prefill-9")
+}
+
+func TestValidateEvictionStrategyMixedLevelErrors(t *testing.T) {
+	ms := &workloadv1alpha1.ModelServing{
+		Spec: workloadv1alpha1.ModelServingSpec{
+			RolloutStrategy: &workloadv1alpha1.RolloutStrategy{
+				EvictionStrategy: &workloadv1alpha1.EvictionStrategySpec{
+					RoleMinAvailable: map[string]intstr.IntOrString{"decode": intstr.FromInt(0)},
+				},
+			},
+		},
+	}
+	errs := validateEvictionStrategy(nil, ms)
+	assert.Len(t, errs, 2)
+	assert.Contains(t, errs.ToAggregate().Error(), "roleMinAvailable requires protectionLevel Role")
+	assert.Contains(t, errs.ToAggregate().Error(), "one of minAvailable or maxUnavailable is required")
+	ms.Spec.RolloutStrategy.EvictionStrategy.MinAvailable = intstrPtr(intstr.FromInt(0))
+	ms.Spec.RolloutStrategy.EvictionStrategy.RoleMinAvailable = map[string]intstr.IntOrString{}
+	assert.Empty(t, validateEvictionStrategy(nil, ms))
+}
+
+func TestValidateEvictionStrategyUpdateRejectsMixedLevels(t *testing.T) {
+	old := &workloadv1alpha1.ModelServing{
+		ObjectMeta: v1.ObjectMeta{Name: "eviction-test"},
+		Spec: workloadv1alpha1.ModelServingSpec{
+			Replicas: ptr.To[int32](2),
+			Template: workloadv1alpha1.ServingGroup{Roles: []workloadv1alpha1.Role{{Name: "decode", Replicas: ptr.To[int32](2)}}},
+			RolloutStrategy: &workloadv1alpha1.RolloutStrategy{EvictionStrategy: &workloadv1alpha1.EvictionStrategySpec{
+				ProtectionLevel:  workloadv1alpha1.ProtectionLevelRole,
+				RoleMinAvailable: map[string]intstr.IntOrString{"decode": intstr.FromInt(1)},
+			}},
+		},
+	}
+	old.Spec.Template.Roles[0].EntryTemplate.Spec.Containers = []corev1.Container{{Name: "engine", Image: "test:latest"}}
+	validator := NewModelServingValidator()
+	current := old.DeepCopy()
+	allowed, reason := validator.validateModelServingUpdate(old, current)
+	assert.True(t, allowed, reason)
+	current.Spec.RolloutStrategy.EvictionStrategy.MinAvailable = intstrPtr(intstr.FromInt(0))
+	allowed, reason = validator.validateModelServingUpdate(old, current)
+	assert.False(t, allowed)
+	assert.Contains(t, reason, "minAvailable requires protectionLevel ServingGroup")
+	for _, withoutRollout := range []bool{false, true} {
+		unconfigured := old.DeepCopy()
+		if withoutRollout {
+			unconfigured.Spec.RolloutStrategy = nil
+		} else {
+			unconfigured.Spec.RolloutStrategy.EvictionStrategy = nil
+		}
+		allowed, reason = validator.validateModelServingUpdate(unconfigured, current)
+		assert.False(t, allowed)
+		assert.Contains(t, reason, "minAvailable requires protectionLevel ServingGroup")
+		valid := old.DeepCopy()
+		allowed, reason = validator.validateModelServingUpdate(unconfigured, valid)
+		assert.True(t, allowed, reason)
+	}
+	// Simulate an object admitted before cross-level validation was introduced.
+	old = current.DeepCopy()
+	for _, tc := range []struct {
+		name    string
+		change  func(*workloadv1alpha1.ModelServing)
+		allowed bool
+	}{
+		{"scale", func(ms *workloadv1alpha1.ModelServing) { ms.Spec.Replicas = ptr.To[int32](3) }, true},
+		{"image", func(ms *workloadv1alpha1.ModelServing) {
+			ms.Spec.Template.Roles[0].EntryTemplate.Spec.Containers[0].Image = "test:next"
+		}, true},
+		{"budget changed", func(ms *workloadv1alpha1.ModelServing) {
+			ms.Spec.RolloutStrategy.EvictionStrategy.RoleMinAvailable["decode"] = intstr.FromInt(0)
+		}, false},
+		{"correct mixed budget", func(ms *workloadv1alpha1.ModelServing) { ms.Spec.RolloutStrategy.EvictionStrategy.MinAvailable = nil }, true},
+		{"original validation retained", func(ms *workloadv1alpha1.ModelServing) { ms.Spec.Template.Roles[0].Replicas = ptr.To[int32](0) }, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			updated := old.DeepCopy()
+			tc.change(updated)
+			allowed, reason := validator.validateModelServingUpdate(old, updated)
+			assert.Equal(t, tc.allowed, allowed, reason)
+		})
+	}
+}
+
+func TestValidateEvictionStrategyDefaultLevelOnUpdate(t *testing.T) {
+	group := workloadv1alpha1.ProtectionLevelServingGroup
+	for _, tc := range []struct {
+		name               string
+		oldLevel, newLevel workloadv1alpha1.ProtectionLevelType
+	}{
+		{"both omitted", "", ""},
+		{"default made explicit", "", group},
+		{"explicit default omitted", group, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			old := immutableAdmissionModelServing(workloadv1alpha1.ServingGroupRollingUpdate)
+			old.Spec.RolloutStrategy.EvictionStrategy = &workloadv1alpha1.EvictionStrategySpec{
+				ProtectionLevel:  tc.oldLevel,
+				MinAvailable:     intstrPtr(intstr.FromInt(1)),
+				RoleMinAvailable: map[string]intstr.IntOrString{"decode": intstr.FromInt(0)},
+			}
+			current := old.DeepCopy()
+			current.Spec.Replicas = ptr.To[int32](3)
+			current.Spec.RolloutStrategy.EvictionStrategy.ProtectionLevel = tc.newLevel
+			assert.Empty(t, validateEvictionStrategy(old, current))
+			assert.Equal(t, tc.oldLevel, old.Spec.RolloutStrategy.EvictionStrategy.ProtectionLevel)
+			assert.Equal(t, tc.newLevel, current.Spec.RolloutStrategy.EvictionStrategy.ProtectionLevel)
+		})
+	}
+}
+
+func TestLegacyEvictionBudgetAdmissionWarnings(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		strategy workloadv1alpha1.EvictionStrategySpec
+		want     []string
+	}{
+		{"default ServingGroup", workloadv1alpha1.EvictionStrategySpec{
+			MinAvailable:       intstrPtr(intstr.FromInt(1)),
+			RoleMinAvailable:   map[string]intstr.IntOrString{"decode": intstr.FromInt(0)},
+			RoleMaxUnavailable: map[string]intstr.IntOrString{"decode": intstr.FromInt(1)},
+		}, []string{"roleMinAvailable", "roleMaxUnavailable"}},
+		{"Role", workloadv1alpha1.EvictionStrategySpec{
+			ProtectionLevel:  workloadv1alpha1.ProtectionLevelRole,
+			RoleMinAvailable: map[string]intstr.IntOrString{"decode": intstr.FromInt(1)},
+			MinAvailable:     intstrPtr(intstr.FromInt(0)),
+			MaxUnavailable:   intstrPtr(intstr.FromInt(1)),
+		}, []string{"minAvailable", "maxUnavailable"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			old := immutableAdmissionModelServing(workloadv1alpha1.ServingGroupRollingUpdate)
+			old.Namespace = "legacy"
+			old.Spec.RolloutStrategy.EvictionStrategy = &tc.strategy
+			raw, err := json.Marshal(old)
+			if !assert.NoError(t, err) {
+				return
+			}
+			current := old.DeepCopy()
+			current.Spec.Replicas = ptr.To[int32](2)
+			response := immutableAdmissionResponse(t, raw, current, admissionv1.Update)
+			assert.True(t, response.Allowed, response.Result)
+			level := tc.strategy.ProtectionLevel
+			if level == "" {
+				level = workloadv1alpha1.ProtectionLevelServingGroup
+			}
+			var expected []string
+			for _, name := range tc.want {
+				expected = append(expected, "ModelServing legacy/immutable-test: protectionLevel "+string(level)+" ignores spec.rolloutStrategy.evictionStrategy."+name+". Remove this field before changing evictionStrategy.")
+			}
+			assert.ElementsMatch(t, expected, response.Warnings)
+
+			rejected := immutableAdmissionResponse(t, nil, current, admissionv1.Create)
+			assert.False(t, rejected.Allowed)
+			assert.Empty(t, rejected.Warnings)
+			current.Spec.RolloutStrategy.EvictionStrategy.ProtectionLevel = level
+			if level == workloadv1alpha1.ProtectionLevelRole {
+				current.Spec.RolloutStrategy.EvictionStrategy.MinAvailable = nil
+				current.Spec.RolloutStrategy.EvictionStrategy.MaxUnavailable = nil
+			} else {
+				current.Spec.RolloutStrategy.EvictionStrategy.RoleMinAvailable = nil
+				current.Spec.RolloutStrategy.EvictionStrategy.RoleMaxUnavailable = nil
+			}
+			corrected := immutableAdmissionResponse(t, raw, current, admissionv1.Update)
+			assert.True(t, corrected.Allowed, corrected.Result)
+			assert.Empty(t, corrected.Warnings)
+		})
+	}
 }

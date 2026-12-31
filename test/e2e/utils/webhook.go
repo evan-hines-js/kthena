@@ -30,6 +30,9 @@ import (
 	"k8s.io/apimachinery/pkg/util/wait"
 )
 
+// webhookProbeAttemptTimeout bounds one probe so a hung attempt is retried on a new connection.
+const webhookProbeAttemptTimeout = 5 * time.Second
+
 // WaitForRouterValidatingWebhook polls until a DryRun ModelRoute create reaches the
 // kthena-router validating webhook (avoids flaky tests while the pod is still starting).
 func WaitForRouterValidatingWebhook(
@@ -72,7 +75,9 @@ func WaitForRouterValidatingWebhookE(
 				},
 			},
 		}
-		_, err := kthenaClient.NetworkingV1alpha1().ModelRoutes(namespace).Create(ctx, probe, metav1.CreateOptions{DryRun: []string{"All"}})
+		attemptCtx, cancelAttempt := context.WithTimeout(ctx, webhookProbeAttemptTimeout)
+		defer cancelAttempt()
+		_, err := kthenaClient.NetworkingV1alpha1().ModelRoutes(namespace).Create(attemptCtx, probe, metav1.CreateOptions{DryRun: []string{"All"}})
 		if err != nil {
 			if isTransientWebhookError(err) {
 				return false, nil
@@ -148,12 +153,57 @@ func WaitForKthenaRouterModelRouteValidatingWebhook(ctx context.Context, kthenaC
 				},
 			},
 		}
-		_, err := kthenaClient.NetworkingV1alpha1().ModelRoutes(namespace).Create(ctx, probe, metav1.CreateOptions{DryRun: []string{"All"}})
+		attemptCtx, cancelAttempt := context.WithTimeout(ctx, webhookProbeAttemptTimeout)
+		defer cancelAttempt()
+		_, err := kthenaClient.NetworkingV1alpha1().ModelRoutes(namespace).Create(attemptCtx, probe, metav1.CreateOptions{DryRun: []string{"All"}})
 		if err != nil {
 			lastErr = err
 			if KthenaRouterModelRouteWebhookErrProbablyNotReady(err) {
 				if logf != nil {
 					logf("kthena-router ModelRoute validating webhook not ready yet, retrying: %v", err)
+				}
+				return false, nil
+			}
+			return false, err
+		}
+		return true, nil
+	})
+	if err != nil {
+		if lastErr != nil {
+			return fmt.Errorf("%w (last error: %v)", err, lastErr)
+		}
+		return err
+	}
+	return nil
+}
+
+// WaitForKthenaRouterModelServerValidatingWebhook polls until a dry-run ModelServer create
+// reaches the kthena-router webhook or the deadline is exceeded. logf may be nil.
+func WaitForKthenaRouterModelServerValidatingWebhook(ctx context.Context, kthenaClient *clientset.Clientset, modelServer *networkingv1alpha1.ModelServer, pollInterval, timeout time.Duration, logf func(string, ...any)) error {
+	if modelServer == nil {
+		return fmt.Errorf("model server probe is nil")
+	}
+	if pollInterval <= 0 {
+		pollInterval = 2 * time.Second
+	}
+	if timeout <= 0 {
+		timeout = 4 * time.Minute
+	}
+
+	waitCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	var lastErr error
+	err := wait.PollUntilContextCancel(waitCtx, pollInterval, true, func(ctx context.Context) (bool, error) {
+		probe := modelServer.DeepCopy()
+		probe.Name = "ss-webhook-probe-" + RandomString(5)
+		attemptCtx, cancelAttempt := context.WithTimeout(ctx, webhookProbeAttemptTimeout)
+		defer cancelAttempt()
+		_, err := kthenaClient.NetworkingV1alpha1().ModelServers(probe.Namespace).Create(attemptCtx, probe, metav1.CreateOptions{DryRun: []string{"All"}})
+		if err != nil {
+			lastErr = err
+			if isTransientWebhookError(err) {
+				if logf != nil {
+					logf("kthena-router ModelServer validating webhook not ready yet, retrying: %v", err)
 				}
 				return false, nil
 			}

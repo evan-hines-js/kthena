@@ -39,7 +39,6 @@ import (
 	"k8s.io/client-go/tools/cache"
 
 	"github.com/volcano-sh/kthena/pkg/autoscaler/util"
-	"github.com/volcano-sh/kthena/pkg/model-serving-controller/inplace"
 )
 
 // promStub starts an httptest.Server that mimics the Prometheus instant-query
@@ -534,8 +533,80 @@ func TestUpdateMetricsKeepsReadyPodWithFailedScrapeAsMissing(t *testing.T) {
 	require.ElementsMatch(t, []algorithm.Metrics{{"queue_depth": 40}, {}}, readyMetrics["queue_depth"])
 }
 
-func TestUpdateMetricsWithDisjointSelectorsScalesToMinAtZeroLoad(t *testing.T) {
+func TestUpdateMetricsTreatsNonFinitePodValuesAsMissing(t *testing.T) {
+	for _, invalid := range []string{"NaN", "+Inf", "-Inf"} {
+		t.Run(invalid, func(t *testing.T) {
+			var requests atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if requests.Add(1) > 1 {
+					_, _ = io.WriteString(w, "# TYPE queue_depth gauge\nqueue_depth "+invalid+"\n")
+					return
+				}
+				_, _ = io.WriteString(w, "# TYPE queue_depth gauge\nqueue_depth 40\n")
+			}))
+			t.Cleanup(server.Close)
+
+			serverURL, err := url.Parse(server.URL)
+			require.NoError(t, err)
+			port, err := strconv.Atoi(serverURL.Port())
+			require.NoError(t, err)
+
+			labels := map[string]string{
+				workload.ModelServingNameLabelKey: "model",
+				workload.EntryLabelKey:            "true",
+			}
+			podA := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "pod-a", Namespace: "default", Labels: labels},
+				Status: corev1.PodStatus{
+					Phase:      corev1.PodRunning,
+					PodIP:      "127.0.0.1",
+					Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+				},
+			}
+			podB := podA.DeepCopy()
+			podB.Name = "pod-b"
+
+			indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+			require.NoError(t, indexer.Add(podA))
+			require.NoError(t, indexer.Add(podB))
+			podLister := corelister.NewPodLister(indexer)
+
+			policy := &workload.AutoscalingPolicy{ObjectMeta: metav1.ObjectMeta{Namespace: "default"}}
+			collector := NewMetricCollector(
+				&workload.Target{TargetRef: corev1.ObjectReference{Namespace: "default", Name: "model"}},
+				policy,
+				algorithm.Metrics{"queue_depth": 10},
+			)
+
+			unreadyCount, readyMetrics, externalMetrics, err := collector.UpdateMetrics(context.Background(), podLister, map[string]workload.MetricSource{
+				"queue_depth": {Pod: &workload.PodMetricSource{Name: "queue_depth", Port: int32(port)}},
+			})
+			require.NoError(t, err)
+			require.Equal(t, map[string]int32{"queue_depth": 0}, unreadyCount)
+			alg := algorithm.RecommendedInstancesAlgorithm{
+				MinInstances:                  1,
+				MaxInstances:                  10,
+				CurrentInstancesCount:         2,
+				Tolerance:                     0.1,
+				MetricTargets:                 algorithm.Metrics{"queue_depth": 10},
+				UnreadyInstancesCountByMetric: unreadyCount,
+				ReadyInstancesMetrics:         readyMetrics,
+				ExternalMetrics:               externalMetrics,
+			}
+			recommended, skip := alg.GetRecommendedInstances()
+			require.False(t, skip)
+			assert.Equal(t, int32(4), recommended)
+			assert.ElementsMatch(t, []algorithm.Metrics{{"queue_depth": 40}, {}}, readyMetrics["queue_depth"])
+		})
+	}
+}
+
+func TestUpdateMetricsWithDisjointSelectors(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/unavailable" {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
 		_, _ = io.WriteString(w, "# TYPE waiting gauge\nwaiting 0\n# TYPE kv gauge\nkv 0\n")
 	}))
 	t.Cleanup(server.Close)
@@ -573,12 +644,13 @@ func TestUpdateMetricsWithDisjointSelectorsScalesToMinAtZeroLoad(t *testing.T) {
 		targets,
 	)
 
-	unreadyCount, readyMetrics, externalMetrics, err := collector.UpdateMetrics(context.Background(), podLister, map[string]workload.MetricSource{
+	sources := map[string]workload.MetricSource{
 		"waiting": {Pod: &workload.PodMetricSource{Name: "waiting", Port: int32(port),
 			LabelSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"role": "prefill"}}}},
 		"kv": {Pod: &workload.PodMetricSource{Name: "kv", Port: int32(port),
 			LabelSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"role": "decode"}}}},
-	})
+	}
+	unreadyCount, readyMetrics, externalMetrics, err := collector.UpdateMetrics(context.Background(), podLister, sources)
 	require.NoError(t, err)
 	require.Equal(t, map[string][]algorithm.Metrics{
 		"waiting": {{"waiting": 0}, {"waiting": 0}},
@@ -600,62 +672,14 @@ func TestUpdateMetricsWithDisjointSelectorsScalesToMinAtZeroLoad(t *testing.T) {
 	recommended, skip := alg.GetRecommendedInstances()
 	require.False(t, skip)
 	require.Equal(t, int32(1), recommended)
-}
 
-func TestEvaluatePodsReadinessRestartCause(t *testing.T) {
-	const image = "example.com/engine:v2"
-	newPod := func(t *testing.T, restartCount int32, phase inplace.Phase) *corev1.Pod {
-		t.Helper()
-		pod := &corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{
-				Namespace: "default",
-				Name:      "pod",
-				UID:       "pod-uid",
-				OwnerReferences: []metav1.OwnerReference{{
-					APIVersion: workload.SchemeGroupVersion.String(),
-					Kind:       workload.ModelServingKind.Kind,
-					UID:        "ms-uid",
-				}},
-			},
-			Status: corev1.PodStatus{
-				Phase:             corev1.PodRunning,
-				ContainerStatuses: []corev1.ContainerStatus{{Name: "main", Image: image, RestartCount: restartCount}},
-			},
-		}
-		if phase != "" {
-			state := &inplace.State{
-				Version:  inplace.StateVersion,
-				OwnerUID: "ms-uid",
-				PodUID:   "pod-uid",
-				Phase:    phase,
-				Baseline: map[string]inplace.ContainerBaseline{"main": {RestartCount: 2}},
-			}
-			if phase == inplace.PhasePatched {
-				state.Patched = map[string]inplace.PatchedContainer{"main": {Image: image, RestartCount: 2}}
-			}
-			value, err := state.Encode()
-			require.NoError(t, err)
-			pod.Annotations = map[string]string{workload.InPlaceUpdateStateAnnotationKey: value}
-		}
-		return pod
-	}
-
-	tests := []struct {
-		name       string
-		pod        func(t *testing.T) *corev1.Pod
-		wantFailed bool
-	}{
-		{name: "no restart", pod: func(t *testing.T) *corev1.Pod { return newPod(t, 0, "") }},
-		{name: "restart without in-place update", pod: func(t *testing.T) *corev1.Pod { return newPod(t, 1, "") }, wantFailed: true},
-		{name: "image-change restart during in-place update", pod: func(t *testing.T) *corev1.Pod { return newPod(t, 3, inplace.PhasePatched) }},
-		{name: "restart beyond the image change during in-place update", pod: func(t *testing.T) *corev1.Pod { return newPod(t, 4, inplace.PhasePatched) }, wantFailed: true},
-		{name: "restart count equal to baseline after in-place update", pod: func(t *testing.T) *corev1.Pod { return newPod(t, 2, inplace.PhaseDone) }},
-		{name: "restart beyond baseline after in-place update", pod: func(t *testing.T) *corev1.Pod { return newPod(t, 3, inplace.PhaseDone) }, wantFailed: true},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			_, failed := evaluatePodsReadiness([]*corev1.Pod{tt.pod(t)})
-			assert.Equal(t, tt.wantFailed, failed)
-		})
-	}
+	// Lose the entire decode metric while prefill continues reporting zero load.
+	sources["kv"].Pod.Uri = "/unavailable"
+	alg.UnreadyInstancesCountByMetric, alg.ReadyInstancesMetrics, alg.ExternalMetrics, err =
+		collector.UpdateMetrics(context.Background(), podLister, sources)
+	require.NoError(t, err)
+	require.Equal(t, []algorithm.Metrics{{"waiting": 0}, {"waiting": 0}}, alg.ReadyInstancesMetrics["waiting"])
+	recommended, skip = alg.GetRecommendedInstances()
+	require.False(t, skip)
+	require.Equal(t, int32(4), recommended)
 }

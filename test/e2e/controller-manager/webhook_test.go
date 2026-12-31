@@ -17,6 +17,7 @@ limitations under the License.
 package controller_manager
 
 import (
+	"context"
 	"sync"
 	"testing"
 	"time"
@@ -27,10 +28,24 @@ import (
 	workload "github.com/volcano-sh/kthena/pkg/apis/workload/v1alpha1"
 	"github.com/volcano-sh/kthena/test/e2e/utils"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/client-go/util/retry"
+	"k8s.io/utils/ptr"
 )
 
 const expectedModelBoosterDeprecationWarning = "ModelBooster is deprecated in v1.1; Use ModelServing, ModelServer, and ModelRoute. " +
 	"Removal is no earlier than v1.5."
+
+func createModelServingWithMaxUnavailable(name string, replicas int32, maxUnavailable int32) *workload.ModelServing {
+	ms := createBasicModelServing(name, replicas, 1)
+	ms.Spec.RolloutStrategy = &workload.RolloutStrategy{
+		Type: workload.ServingGroupRollingUpdate,
+		RollingUpdateConfiguration: &workload.RollingUpdateConfiguration{
+			MaxUnavailable: ptr.To(intstr.FromInt32(maxUnavailable)),
+		},
+	}
+	return ms
+}
 
 type recordingWarningHandler struct {
 	mu       sync.Mutex
@@ -124,6 +139,51 @@ func TestWebhook(t *testing.T) {
 			expectError: true,
 			errorMsg:    "should be a non-negative integer",
 		},
+		{
+			name:        "Invalid ModelServing (maxUnavailable above replicas)",
+			resource:    createModelServingWithMaxUnavailable("webhook-max-unavailable", 2, 3),
+			expectError: true,
+			errorMsg:    "maxUnavailable cannot be greater than replicas",
+		},
+		{
+			name:     "Valid ModelServing (zero replicas skip replica-bound budget checks)",
+			resource: createModelServingWithMaxUnavailable("webhook-zero-replicas", 0, 3),
+		},
+		{
+			name:        "Invalid ModelServing (bootstrapAccelerateStrategy unknown role)",
+			resource:    createInvalidBootstrapModelServingUnknownRole(),
+			expectError: true,
+			errorMsg:    "does not exist in spec.template.roles",
+		},
+		{
+			name:        "Invalid ModelServing (managed modelexpress plugin in spec.plugins)",
+			resource:    createInvalidBootstrapModelServingManagedPlugin(),
+			expectError: true,
+			errorMsg:    "plugin modelexpress is managed by spec.bootstrapAccelerateStrategy",
+		},
+		{
+			name:        "Invalid ModelServing (bootstrapAccelerateStrategy missing engine container)",
+			resource:    createInvalidBootstrapModelServingMissingEngineContainer(),
+			expectError: true,
+			errorMsg:    "must contain one of the ModelExpress engine containers",
+		},
+		{
+			name:        "Invalid ModelServing (bootstrapAccelerateStrategy zero initialSeedReplicas)",
+			resource:    createInvalidBootstrapModelServingInvalidSeed(),
+			expectError: true,
+			errorMsg:    "must be a positive integer",
+		},
+		{
+			name:        "Invalid ModelServing (bootstrapAccelerateStrategy invalid readyURL)",
+			resource:    createInvalidBootstrapModelServingInvalidReadyURL(),
+			expectError: true,
+			errorMsg:    "must be an absolute http or https URL",
+		},
+		{
+			name:        "Valid ModelServing with BootstrapAccelerateStrategy (DryRun)",
+			resource:    createValidBootstrapModelServingForWebhookTest(),
+			expectError: false,
+		},
 	}
 
 	for _, tc := range testCases {
@@ -156,6 +216,77 @@ func TestWebhook(t *testing.T) {
 				assert.True(t, warningHandler.contains(expectedModelBoosterDeprecationWarning),
 					"Expected ModelBooster deprecation warning")
 			}
+		})
+	}
+}
+
+// TestEvictionBudgetProtectionLevel exercises admission through the API server
+// for creation and updates with each incompatible budget field.
+func TestEvictionBudgetProtectionLevel(t *testing.T) {
+	ctx, client, _ := setupControllerManagerE2ETest(t)
+	resources := client.WorkloadV1alpha1().ModelServings(testNamespace)
+	for _, tc := range []struct {
+		name  string
+		level workload.ProtectionLevelType
+		field string
+	}{
+		{"group-role-min", workload.ProtectionLevelServingGroup, "roleMinAvailable"},
+		{"group-role-max", workload.ProtectionLevelServingGroup, "roleMaxUnavailable"},
+		{"role-group-min", workload.ProtectionLevelRole, "minAvailable"},
+		{"role-group-max", workload.ProtectionLevelRole, "maxUnavailable"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ms := createBasicModelServing("eviction-"+tc.name, 1, 1)
+			strategy := &workload.EvictionStrategySpec{ProtectionLevel: tc.level}
+			if tc.level == workload.ProtectionLevelRole {
+				strategy.RoleMinAvailable = map[string]intstr.IntOrString{"prefill": intstr.FromInt(0)}
+			} else {
+				strategy.MinAvailable = ptr.To(intstr.FromInt(0))
+			}
+			ms.Spec.RolloutStrategy.EvictionStrategy = strategy
+			invalid := ms.DeepCopy()
+			budget := invalid.Spec.RolloutStrategy.EvictionStrategy
+			switch tc.field {
+			case "roleMinAvailable":
+				budget.RoleMinAvailable = map[string]intstr.IntOrString{"prefill": intstr.FromInt(0)}
+			case "roleMaxUnavailable":
+				budget.RoleMaxUnavailable = map[string]intstr.IntOrString{"prefill": intstr.FromInt(0)}
+			case "minAvailable":
+				budget.MinAvailable = ptr.To(intstr.FromInt(0))
+			case "maxUnavailable":
+				budget.MaxUnavailable = ptr.To(intstr.FromInt(0))
+			}
+			_, err := resources.Create(ctx, invalid, metav1.CreateOptions{DryRun: []string{metav1.DryRunAll}})
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.field+" requires protectionLevel")
+
+			_, err = resources.Create(ctx, ms, metav1.CreateOptions{})
+			require.NoError(t, err)
+			t.Cleanup(func() {
+				assert.NoError(t, resources.Delete(context.Background(), ms.Name, metav1.DeleteOptions{}))
+			})
+			err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
+				current, err := resources.Get(ctx, ms.Name, metav1.GetOptions{})
+				if err != nil {
+					return err
+				}
+				current.Spec.RolloutStrategy.EvictionStrategy = budget
+				_, err = resources.Update(ctx, current, metav1.UpdateOptions{DryRun: []string{metav1.DryRunAll}})
+				return err
+			})
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.field+" requires protectionLevel")
+
+			err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
+				current, err := resources.Get(ctx, ms.Name, metav1.GetOptions{})
+				if err != nil {
+					return err
+				}
+				current.Spec.Replicas = ptr.To[int32](2)
+				_, err = resources.Update(ctx, current, metav1.UpdateOptions{DryRun: []string{metav1.DryRunAll}})
+				return err
+			})
+			require.NoError(t, err, "Scaling a valid eviction configuration should remain allowed")
 		})
 	}
 }
